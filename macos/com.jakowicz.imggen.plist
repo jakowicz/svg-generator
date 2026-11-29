@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.jakowicz.imggen</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>cd /Users/simon/Dev/github/jakowicz/ff &amp;&amp; exec /Users/simon/.nvm/versions/node/v24.18.0/bin/node ./tools/svg-generator/scripts/asset-forge.mjs</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/simon/Dev/github/jakowicz/ff</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/Users/simon/Library/Logs/ImgGen/asset-forge.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/simon/Library/Logs/ImgGen/asset-forge-error.log</string>
+</dict>
+</plist>

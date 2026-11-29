@@ -6,12 +6,17 @@
  * It deliberately binds to loopback only and does not use a shell, so prompt
  * text and output paths cannot become shell commands.
  */
+import { timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { access, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { constants } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { makeWhiteBackgroundTransparent, PNG_TRANSPARENCY_VERSION } from './png-transparency.mjs';
+import { MAGENTA_KEY_BACKGROUND_DESCRIPTION, makeMagentaBackgroundTransparent, PNG_CHROMA_KEY_VERSION, PNG_TRANSPARENCY_VERSION } from './png-transparency.mjs';
+
+import { generateFluxImage } from './comfy-flux.mjs';
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const workspaceDirectory = resolve(process.cwd());
@@ -20,24 +25,72 @@ const projectConfigFile = resolve(workspaceDirectory, 'asset-forge.config.json')
 const historyFile = resolve(workspaceDirectory, '.asset-forge-history.json');
 const jobStoreFile = resolve(workspaceDirectory, '.asset-forge-queue.json');
 const jobStoreTemporaryFile = resolve(workspaceDirectory, '.asset-forge-queue.json.tmp');
-const host = '127.0.0.1';
+// Docker uses a bridge network, so its loopback interface cannot reach an
+// Ollama process running on the host. Keep the local defaults, while allowing
+// Compose to point at Docker Desktop's host gateway and expose the HTTP server.
+const host = process.env.ASSET_FORGE_HOST ?? '127.0.0.1';
 const port = Number(process.env.ASSET_FORGE_PORT ?? 4177);
-const ollamaApi = 'http://127.0.0.1:11434';
+const ollamaApi = (process.env.OLLAMA_API_URL ?? 'http://127.0.0.1:11434').replace(/\/+$/, '');
+const comfyApi = (process.env.COMFYUI_API_URL ?? 'http://127.0.0.1:8188').replace(/\/+$/, '');
 const defaultModel = 'x/flux2-klein:9b';
+const fluxModels = Object.freeze([
+  { id: 'x/flux2-klein:9b', label: 'Flux Klein 9B — best quality (default)' },
+  { id: 'x/flux2-klein:4b', label: 'Flux Klein 4B — faster' },
+]);
+const qwenImageEditModel = 'qwen-image-edit';
 const promptModel = 'gemma4:12b';
+const qwenHostApi = (process.env.QWEN_HOST_API_URL ?? '').replace(/\/+$/, '');
+const qwenBridgeKeyFile = process.env.QWEN_BRIDGE_KEY_FILE ?? resolve(homedir(), '.config/asset-forge/qwen-bridge-key');
+const qwenBridgePath = '/api/local/qwen-image-edit';
+const qwenBridgeBodyLimit = 24 * 1024 * 1024;
+const qwenPython = resolve(scriptDirectory, '..', '.venv-qwen-image-edit', 'bin', 'python');
+const qwenImageEditScript = resolve(scriptDirectory, 'qwen-image-edit.py');
 const assetNamePattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const defaultStyle = {
   id: 'default-game',
   label: 'Default game artwork',
-  prompt: 'clean, readable 2D fantasy game artwork with strong silhouettes, balanced colours, and a plain white working canvas that Asset Forge converts to transparency',
+  prompt: 'high-detail 2D fantasy game illustration with clean ink outlines, smooth hand-painted shading, crisp materials, strong silhouettes, and balanced colours; no pixel art, pixelated rendering, blocky sprite aesthetic, 16-bit look, or retro pixel treatment',
 };
 const assetRootCandidates = ['public/assets/svg', 'assets/svg', 'public/assets', 'assets', 'src/assets'];
-const backgroundRequirement = 'Hard requirement: use a plain, solid, opaque pure white (#FFFFFF) background. Do not use transparency, gradients, scenery, frames, floor shadows, or environmental background elements.';
-const compositionRequirement = 'Hard requirement: compose for a square game-asset canvas. Centre the complete subject and make its longest dimension fill approximately 88% of the canvas. Keep a consistent 6% safe margin on every side: no part of the subject may touch, cross, or be cropped by an image edge. The white background must extend to every canvas edge.';
+const backgroundRequirement = `Hard requirement: use a ${MAGENTA_KEY_BACKGROUND_DESCRIPTION} background. Never use pink, magenta, fuchsia, or colours close to #FF00FF anywhere in the subject. Do not use transparency, gradients, scenery, frames, floor shadows, or environmental background elements.`;
+const compositionRequirement = 'Hard requirement: compose for a square game-asset canvas. Centre the complete subject and make its longest dimension fill approximately 88% of the canvas. Keep a consistent 6% safe margin on every side: no part of the subject may touch, cross, or be cropped by an image edge. The solid magenta background must extend to every canvas edge.';
 const summonAnimationStates = [
-  { id: 'charge', label: 'Charge', direction: 'a magical charging pose: gathering energy, braced stance, focused silhouette, ready to attack' },
-  { id: 'attack', label: 'Attack', direction: 'a decisive attack pose at the moment of release or impact, dynamic but fully contained in the square canvas' },
-  { id: 'exit', label: 'Exit', direction: 'an exit pose: energy dissipating as the summon departs, calm and readable rather than an attack pose' },
+  { id: 'charge', label: 'Charge', poses: [
+    { id: 'grounded-sphere', label: 'Grounded sphere', instruction: 'Plant the body in a low braced stance and gather one large, clearly visible glowing energy sphere between the forward limbs.' },
+    { id: 'skyward-channel', label: 'Skyward channel', instruction: 'Face upward with limbs or wings raised high, visibly drawing a vertical column of magical energy down from above.' },
+    { id: 'twin-orbs', label: 'Twin orbs', instruction: 'Hold two distinct glowing energy orbs wide apart on either side of the body, with a tense, symmetrical charging silhouette.' },
+    { id: 'rune-circle', label: 'Rune circle', instruction: 'Stand at the centre of a bright circular rune on the ground, with energy spiralling upward around the body.' },
+    { id: 'coiled-power', label: 'Coiled power', instruction: 'Crouch or coil tightly as bands of energy wrap around the body, clearly compressing power before release.' },
+    { id: 'forward-guard', label: 'Forward guard', instruction: 'Lean forward behind a large magical shield or aura, one limb extended and visibly charging power at its tip.' },
+    { id: 'wing-spread', label: 'Wing spread', instruction: 'Spread wings, cloak, fins, or outer silhouette to their widest clear shape while glowing energy builds at the chest or core.' },
+    { id: 'floating-charge', label: 'Floating charge', instruction: 'Hover slightly above the ground with a strong glowing aura below, limbs drawn inward while magical particles converge on the body.' },
+    { id: 'crystal-focus', label: 'Crystal focus', instruction: 'Focus energy into a single bright crystal-like point directly in front of the body, with a deliberate ritual-like stance.' },
+    { id: 'storm-gather', label: 'Storm gather', instruction: 'Brace against swirling wind, sparks, and small energy arcs that visibly converge toward the body from several directions.' },
+  ] },
+  { id: 'attack', label: 'Attack', poses: [
+    { id: 'forward-blast', label: 'Forward blast', instruction: 'Turn the body toward the target and release one large magical blast straight forward from fully extended limbs, mouth, or core.' },
+    { id: 'sweeping-arc', label: 'Sweeping arc', instruction: 'Use a broad sideways sweep that leaves one unmistakable curved arc of magic across the front of the body.' },
+    { id: 'ground-slam', label: 'Ground slam', instruction: 'Strike or slam the ground with force, creating a bright radial burst and visible cracks or shockwave beneath the body.' },
+    { id: 'aerial-dive', label: 'Aerial dive', instruction: 'Lean or dive diagonally forward through the air, with a clear trailing streak of magic behind the body.' },
+    { id: 'projectile-volley', label: 'Projectile volley', instruction: 'Fire three clearly separated magical projectiles in a fan pattern away from the body.' },
+    { id: 'cone-burst', label: 'Cone burst', instruction: 'Release a wide cone-shaped burst of magic directly ahead, with the body anchored behind the expanding effect.' },
+    { id: 'lightning-strike', label: 'Lightning strike', instruction: 'Call down or project one bold zig-zag lightning strike, with the body in a forceful outstretched casting pose.' },
+    { id: 'spinning-strike', label: 'Spinning strike', instruction: 'Twist the body into a dynamic spinning attack, leaving a circular ring of magical motion around it.' },
+    { id: 'lunge-impact', label: 'Lunge impact', instruction: 'Lunge hard forward at the exact moment of impact, with one large starburst or hit flash at the leading edge.' },
+    { id: 'beam-channel', label: 'Beam channel', instruction: 'Hold a stable, unmistakable firing stance while a continuous thick beam of energy projects straight out from the body.' },
+  ] },
+  { id: 'exit', label: 'Exit', poses: [
+    { id: 'rising-dissolve', label: 'Rising dissolve', instruction: 'Rise upward while the lower body dissolves into clearly visible magical particles and mist.' },
+    { id: 'portal-step', label: 'Portal step', instruction: 'Turn toward a bright circular portal behind the body and take a clear step or retreat into it.' },
+    { id: 'spiral-fade', label: 'Spiral fade', instruction: 'Remain upright while a strong spiral of energy wraps around the body and visibly carries particles away.' },
+    { id: 'winged-ascent', label: 'Winged ascent', instruction: 'Angle upward in flight with wings, cloak, fins, or outer silhouette clearly trailing fading magical light.' },
+    { id: 'kneeling-release', label: 'Kneeling release', instruction: 'Lower into a calm kneeling or bowed pose as the gathered energy leaves the body in soft outward waves.' },
+    { id: 'backward-vanish', label: 'Backward vanish', instruction: 'Lean or move backward with the front of the body still visible while the rear dissolves into fading particles.' },
+    { id: 'shattered-light', label: 'Shattered light', instruction: 'Break apart into a controlled cloud of glowing shards or motes, while the central silhouette remains briefly recognisable.' },
+    { id: 'calm-descend', label: 'Calm descend', instruction: 'Descend gently with a relaxed, calm silhouette as the surrounding aura reduces to a few fading sparkles.' },
+    { id: 'smoke-trail', label: 'Smoke trail', instruction: 'Turn away and depart with a long, clear magical smoke or mist trail flowing behind the body.' },
+    { id: 'return-sigil', label: 'Return sigil', instruction: 'Stand over a glowing return sigil as a vertical shaft of light lifts the body away into small fading particles.' },
+  ] },
 ];
 
 function assetFileName(name) {
@@ -53,20 +106,60 @@ function assetFileName(name) {
   return fileName;
 }
 
-function artworkNames(value) {
+function splitArtworkEntries(value) {
+  const entries = [];
+  let current = '';
+  let parentheses = 0;
+  for (const character of value) {
+    if (character === '(') parentheses += 1;
+    if (character === ')') {
+      parentheses -= 1;
+      if (parentheses < 0) throw new Error('Artwork guidance contains an unmatched closing parenthesis.');
+    }
+    if (character === ',' && parentheses === 0) {
+      entries.push(current.trim());
+      current = '';
+    } else {
+      current += character;
+    }
+  }
+  if (parentheses !== 0) throw new Error('Artwork guidance contains an unmatched opening parenthesis.');
+  entries.push(current.trim());
+  return entries;
+}
+
+function artworkEntries(value) {
   if (typeof value !== 'string') throw new Error('Enter one or more artwork names.');
-  const names = value.split(',').map((name) => name.trim());
-  if (names.length > 20) throw new Error('Queue no more than 20 artwork names at once.');
-  if (names.some((name) => !name)) throw new Error('Remove empty names from the comma-separated list.');
-  const fileNames = names.map(assetFileName);
+  const entries = splitArtworkEntries(value);
+  if (entries.length > 20) throw new Error('Queue no more than 20 artwork names at once.');
+  if (entries.some((entry) => !entry)) throw new Error('Remove empty names from the comma-separated list.');
+  const parsed = entries.map((entry) => {
+    const match = entry.match(/^([^()]+?)(?:\s*\(([^()]+)\))?$/);
+    if (!match) throw new Error('Use guidance in one pair of brackets, for example: Mika (blue clothing, child, red hair).');
+    const name = match[1].trim();
+    const guidance = match[2]?.trim();
+    if (guidance && guidance.length > 700) throw new Error('Artwork guidance must be 700 characters or fewer.');
+    return { name, ...(guidance ? { guidance, subjectName: `${name} (${guidance})` } : {}) };
+  });
+  const fileNames = parsed.map(({ name }) => assetFileName(name));
   if (new Set(fileNames).size !== fileNames.length) throw new Error('Each artwork name must produce a unique file name.');
-  return names;
+  return parsed;
 }
 
 function summonAnimationState(stateId) {
   const state = summonAnimationStates.find((candidate) => candidate.id === stateId);
   if (!state) throw new Error('Summon animation state is invalid.');
   return state;
+}
+
+function summonAnimationPose(stateId, poseId, instruction) {
+  const state = summonAnimationState(stateId);
+  const pose = state.poses.find((candidate) => candidate.id === poseId);
+  if (!pose) throw new Error(`Choose a valid ${state.label.toLowerCase()} pose.`);
+  if (typeof instruction !== 'string' || !instruction.trim()) throw new Error(`${state.label} pose instructions cannot be empty.`);
+  const finalInstruction = instruction.trim();
+  if (finalInstruction.length > 900) throw new Error(`${state.label} pose instructions must be 900 characters or fewer.`);
+  return { state, pose, instruction: finalInstruction };
 }
 
 function artworkCategory(outputDirectory) {
@@ -101,6 +194,10 @@ function artworkStyle(style) {
   const selectedStyle = projectConfig.styles.find((candidate) => candidate.id === style);
   if (!selectedStyle) throw new Error('Choose a supported artwork style.');
   return selectedStyle.prompt;
+}
+
+function isSupportedModel(model) {
+  return model === qwenImageEditModel || fluxModels.some((candidate) => candidate.id === model);
 }
 
 function normaliseFolder(folder) {
@@ -155,15 +252,16 @@ async function loadProjectConfig() {
 const projectConfig = await loadProjectConfig();
 
 function json(response, status, payload) {
+  if (response.headersSent || response.writableEnded) return;
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   response.end(JSON.stringify(payload));
 }
 
-async function requestBody(request) {
+async function requestBody(request, limit = 32_000) {
   let body = '';
   for await (const chunk of request) {
     body += chunk;
-    if (body.length > 32_000) throw new Error('Request is too large.');
+    if (body.length > limit) throw new Error('Request is too large.');
   }
   try { return JSON.parse(body); } catch { throw new Error('Request body must be valid JSON.'); }
 }
@@ -212,24 +310,29 @@ async function generateTextWithOllama(model, prompt, onActivity) {
   return generated;
 }
 
-async function createArtworkPrompt({ name, subjectName = name, outputDirectory, style = projectConfig.styles[0].id, animationState }, onActivity) {
+async function createArtworkPrompt({ name, subjectName = name, outputDirectory, style = projectConfig.styles[0].id, animationState, animationPoseId, animationPoseInstruction }, onActivity) {
   const assetName = assetFileName(name);
   const category = artworkCategory(outputDirectory);
   const styleDescription = artworkStyle(style);
-  const stateDirection = animationState ? `This is the ${summonAnimationState(animationState).label.toLowerCase()} animation pose for the existing summon: ${summonAnimationState(animationState).direction}. Preserve the summon’s identity, proportions, palette, and visual style across all of its animation poses.` : '';
-  const instruction = `You write concise, production-ready image prompts. Create a single Flux image-generation prompt for "${subjectName.trim()}", which is ${category}. Use this visual style: ${styleDescription}. Describe only that named ${category}; preserve a clean, centred silhouette at game UI size, no text, logo, frame, UI, scenery, or cropped parts. ${stateDirection} ${compositionRequirement} ${backgroundRequirement} Do not mention SVG, vectorisation, Flux, or this instruction. Return only the final prompt in one paragraph.`;
+  const folderId = selectedOutputFolder(outputDirectory).id;
+  const fullBodyRequirement = ['characters', 'npcs', 'enemies'].includes(folderId)
+    ? 'Hard composition rule: this is a full-body game character asset. Show the complete figure from head to feet, including both arms and footwear, in a standing or active pose. Never generate a headshot, bust, portrait crop, waist-up view, or cut-off limbs.'
+    : '';
+  const selectedPose = animationState ? summonAnimationPose(animationState, animationPoseId, animationPoseInstruction) : undefined;
+  const stateDirection = selectedPose ? `This is the ${selectedPose.state.label.toLowerCase()} animation pose for the existing summon. Its required pose is: ${selectedPose.instruction} Preserve the summon’s identity, proportions, palette, and visual style across all of its animation poses.` : '';
+  const instruction = `You write concise, production-ready image prompts. Create a single Flux image-generation prompt for "${subjectName.trim()}", which is ${category}. Use this visual style: ${styleDescription}. Describe only that named ${category}; preserve a clean, centred silhouette at game UI size, with no visible words, letters, typography, watermark, signature, logo, frame, UI, scenery, or cropped parts. Hard visual rule: use smooth, high-resolution illustrated rendering with clean curves and fine detail. Do not use pixel art, pixelated rendering, a blocky sprite aesthetic, 16-bit styling, low-resolution texture, or retro pixel treatment. ${fullBodyRequirement} ${stateDirection} ${compositionRequirement} ${backgroundRequirement} Do not mention SVG, vectorisation, Flux, or this instruction. Return only the final prompt in one paragraph.`;
   const prompt = stripTerminalCodes(await generateTextWithOllama(promptModel, instruction, onActivity)).trim();
   if (!prompt) throw new Error('Gemma returned an empty prompt. Make sure gemma4:12b is installed and try again.');
   return { prompt, model: promptModel, assetName, category, style };
 }
 
-async function generateImageWithOllama(model, prompt, onActivity) {
+async function generateImageWithOllama(model, prompt, onActivity, referenceImage) {
   let response;
   try {
     response = await fetch(`${ollamaApi}/api/generate`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model, prompt, stream: false }),
+      body: JSON.stringify({ model, prompt, stream: false, ...(referenceImage ? { images: [referenceImage.toString('base64')] } : {}) }),
     });
   } catch (error) {
     throw new Error(`Could not reach Ollama at ${ollamaApi}. Start Ollama and try again. (${error.message})`);
@@ -241,10 +344,91 @@ async function generateImageWithOllama(model, prompt, onActivity) {
   return Buffer.from(result.image, 'base64');
 }
 
-async function forgeAsset({ outputDirectory, name, subjectName = name, style = projectConfig.styles[0].id, model = defaultModel, overwrite = false, animationState }, reportProgress = () => {}, reportActivity = () => {}) {
+async function loadReferenceImage(referenceImagePath) {
+  if (!referenceImagePath) return undefined;
+  if (typeof referenceImagePath !== 'string') throw new Error('Reference image path is invalid.');
+  const resolvedPath = resolve(referenceImagePath);
+  if (relative(workspaceDirectory, resolvedPath).startsWith('..')) throw new Error('Reference image must be inside this project.');
+  try {
+    return await readFile(resolvedPath);
+  } catch (error) {
+    throw new Error(`Could not read the animation reference image: ${error.message}`);
+  }
+}
+
+async function generateImageWithQwen(prompt, referenceImagePath, onActivity) {
+  if (!referenceImagePath) throw new Error('Qwen animation poses require the original summon PNG as a reference image.');
+  const reference = await loadReferenceImage(referenceImagePath);
+  if (!qwenHostApi) return runNativeQwen(prompt, reference, onActivity);
+
+  let response;
+  try {
+    const key = (await readFile(qwenBridgeKeyFile, 'utf8')).trim();
+    response = await fetch(qwenHostApi + qwenBridgePath, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-asset-forge-qwen': key },
+      body: JSON.stringify({ prompt, image: reference.toString('base64') }),
+      signal: AbortSignal.timeout(45 * 60 * 1000),
+    });
+  } catch (error) {
+    throw new Error(`Could not reach native Asset Forge for Qwen at ${qwenHostApi}: ${error.cause?.code ?? error.message}`);
+  }
+  let result;
+  try {
+    result = await response.json();
+  } catch (error) {
+    throw new Error(`Native Qwen response did not complete: ${error.cause?.code ?? error.message}`);
+  }
+  if (!response.ok || result?.error) throw new Error(result?.error ?? `Native Qwen returned HTTP ${response.status}.`);
+  if (typeof result?.image !== 'string' || !result.image) throw new Error('Native Qwen returned no image.');
+  onActivity?.();
+  return Buffer.from(result.image, 'base64');
+}
+
+let nativeQwenQueue = Promise.resolve();
+function runNativeQwen(prompt, reference, onActivity) {
+  const job = nativeQwenQueue.then(() => generateNativeQwen(prompt, reference, onActivity));
+  nativeQwenQueue = job.catch(() => {});
+  return job;
+}
+
+async function generateNativeQwen(prompt, reference, onActivity) {
+  try {
+    await Promise.all([access(qwenPython, constants.X_OK), access(qwenImageEditScript, constants.R_OK)]);
+  } catch {
+    throw new Error('Qwen Image Edit is not installed in the native Asset Forge runtime.');
+  }
+
+  const temporaryDirectory = await mkdtemp(resolve(tmpdir(), 'asset-forge-qwen-'));
+  const referencePath = resolve(temporaryDirectory, 'reference.png');
+  const outputPath = resolve(temporaryDirectory, 'pose.png');
+  try {
+    await writeFile(referencePath, reference);
+    await new Promise((resolveGeneration, rejectGeneration) => {
+      const child = spawn(qwenPython, [qwenImageEditScript, '--input', referencePath, '--output', outputPath, '--prompt', prompt], { cwd: workspaceDirectory });
+      let diagnostics = '';
+      const record = (chunk) => {
+        diagnostics = `${diagnostics}${chunk}`.slice(-4_000);
+        onActivity?.();
+      };
+      child.stdout.on('data', record);
+      child.stderr.on('data', record);
+      child.once('error', (error) => rejectGeneration(new Error(`Could not start Qwen Image Edit: ${error.message}`)));
+      child.once('close', (code) => {
+        if (code === 0) resolveGeneration();
+        else rejectGeneration(new Error(`Qwen Image Edit failed${diagnostics ? `: ${stripTerminalCodes(diagnostics).trim()}` : ` with exit code ${code}`}`));
+      });
+    });
+    return await readFile(outputPath);
+  } finally {
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+}
+
+async function forgeAsset({ outputDirectory, name, subjectName = name, style = projectConfig.styles[0].id, model = defaultModel, overwrite = false, animationState, animationPoseId, animationPoseLabel, animationPoseInstruction, referenceImagePath }, reportProgress = () => {}, reportActivity = () => {}) {
   const assetName = assetFileName(name);
   const folder = selectedOutputFolder(outputDirectory);
-  if (typeof model !== 'string' || !/^[-/a-zA-Z0-9_.:]+$/.test(model)) throw new Error('Model name is invalid.');
+  if (typeof model !== 'string' || !isSupportedModel(model)) throw new Error('Choose a supported image model.');
 
   const outputFolder = resolve(workspaceDirectory, folder.path);
   await access(outputFolder, constants.W_OK);
@@ -256,14 +440,25 @@ async function forgeAsset({ outputDirectory, name, subjectName = name, style = p
   }
 
   reportProgress(`Running Gemma 4 12B for the ${style} style prompt…`, 1, 'gemma');
-  const promptResult = await createArtworkPrompt({ name, subjectName, outputDirectory, style, animationState }, reportActivity);
-  reportProgress(`Running Flux (${model})…`, 2, 'flux');
-  const pngData = await generateImageWithOllama(model, `${promptResult.prompt}\n\n${compositionRequirement}\n${backgroundRequirement}`, reportActivity);
-  reportProgress('Removing the white background for Unity-ready transparency…', 3, 'transparent');
-  const { pngData: transparentPng } = makeWhiteBackgroundTransparent(pngData);
+  const promptResult = await createArtworkPrompt({ name, subjectName, outputDirectory, style, animationState, animationPoseId, animationPoseInstruction }, reportActivity);
+  const isQwenImageEdit = model === qwenImageEditModel;
+  reportProgress(isQwenImageEdit ? 'Running Qwen Image Edit on Apple Metal (this can take 10–15 minutes)…' : `Running Flux (${model})…`, 2, isQwenImageEdit ? 'qwen' : 'flux');
+  const referenceImage = isQwenImageEdit ? undefined : await loadReferenceImage(referenceImagePath);
+  const referenceRequirement = referenceImage ? 'The supplied reference image is authoritative: preserve that exact character identity, silhouette, palette, costume, proportions, and rendering style. Change only the requested animation pose; do not invent a different creature or redesign it.' : '';
+  const qwenPoseRequirement = isQwenImageEdit && animationState
+    ? `NON-NEGOTIABLE POSE REQUIREMENT: Create the ${summonAnimationState(animationState).label.toUpperCase()} pose exactly as follows: ${animationPoseInstruction}. This output must have a clearly different full-body silhouette and action from the reference image. Do not keep the reference pose or make only a subtle change. Preserve the exact summon identity, costume, colours, and rendering style while obeying this pose requirement.`
+    : '';
+  const fullPrompt = `${promptResult.prompt}\n\n${referenceRequirement}\n\n${qwenPoseRequirement}\n\n${compositionRequirement}\n${backgroundRequirement}`;
+  const pngData = isQwenImageEdit
+    ? await generateImageWithQwen(fullPrompt, referenceImagePath, reportActivity)
+    : model === defaultModel
+      ? await generateFluxImage(comfyApi, fullPrompt, reportActivity, referenceImage)
+      : await generateImageWithOllama(model, fullPrompt, reportActivity, referenceImage);
+  reportProgress('Removing the reserved magenta background for Unity-ready transparency…', 3, 'transparent');
+  const { pngData: transparentPng } = makeMagentaBackgroundTransparent(pngData);
   reportProgress('Saving the transparent PNG into the selected folder…', 4, 'save');
   await writeFile(pngPath, transparentPng);
-  return { pngPath, model, assetName, style, folderId: folder.id, animationState, transparentBackground: true, transparencyVersion: PNG_TRANSPARENCY_VERSION };
+  return { pngPath, model, assetName, style, folderId: folder.id, animationState, animationPoseId, animationPoseLabel, animationPoseInstruction, transparentBackground: true, transparencyMethod: 'magenta-key', transparencyVersion: PNG_CHROMA_KEY_VERSION };
 }
 
 const jobs = new Map();
@@ -272,9 +467,28 @@ let runningJob = false;
 let nextJobId = 1;
 let jobStoreWrite = Promise.resolve();
 
+function guidanceFromJob(job) {
+  const directGuidance = typeof job.guidance === 'string' ? job.guidance.trim() : '';
+  if (directGuidance) return directGuidance;
+  const payloadGuidance = typeof job.payload?.guidance === 'string' ? job.payload.guidance.trim() : '';
+  if (payloadGuidance) return payloadGuidance;
+  const subjectName = typeof job.payload?.subjectName === 'string' ? job.payload.subjectName.trim() : '';
+  const name = typeof job.name === 'string' ? job.name.trim() : '';
+  const prefix = `${name} (`;
+  return subjectName.startsWith(prefix) && subjectName.endsWith(')') ? subjectName.slice(prefix.length, -1).trim() : undefined;
+}
+
 function publicJob(job) {
   const { payload, ...details } = job;
-  return details;
+  const guidance = guidanceFromJob(job);
+  const folder = projectConfig.outputFolders.find((candidate) => candidate.path === payload?.outputDirectory);
+  const model = job.result?.model ?? payload?.model ?? defaultModel;
+  return {
+    ...details,
+    model,
+    ...(folder ? { folderId: folder.id, assetType: folder.label } : {}),
+    ...(guidance ? { guidance } : {}),
+  };
 }
 
 function jobStoreSnapshot() {
@@ -300,6 +514,11 @@ async function queueJobs(kind, payloads) {
     id: String(nextJobId++),
     kind,
     name: payload.name.trim(),
+    guidance: typeof payload.guidance === 'string' && payload.guidance.trim() ? payload.guidance.trim() : undefined,
+    animationState: payload.animationState,
+    animationPoseId: payload.animationPoseId,
+    animationPoseLabel: payload.animationPoseLabel,
+    animationPoseInstruction: payload.animationPoseInstruction,
     status: 'queued',
     stage: 'Waiting for the previous job…',
     step: 0,
@@ -334,7 +553,7 @@ async function processQueue() {
         const reportProgress = (stage, step, phase) => updateJob(job, { stage, step, phase, stageStartedAt: new Date().toISOString(), lastActivityAt: undefined });
         const reportActivity = () => updateJob(job, { lastActivityAt: new Date().toISOString() });
         const result = await forgeAsset(job.payload, reportProgress, reportActivity);
-        await recordArtwork(result, job.name);
+        await recordArtwork(result, job.name, job.guidance);
         updateJob(job, { status: 'complete', stage: 'PNG saved.', result, finishedAt: new Date().toISOString() });
       } catch (error) {
         updateJob(job, { status: 'failed', stage: 'Job failed.', error: error instanceof Error ? error.message : 'Asset generation failed.', finishedAt: new Date().toISOString() });
@@ -368,27 +587,25 @@ async function loadPersistedJobs() {
         ...savedJob,
         id: String(savedJob.id),
         name,
+        guidance: typeof savedJob.payload.guidance === 'string' && savedJob.payload.guidance.trim() ? savedJob.payload.guidance.trim() : undefined,
+        animationState: savedJob.payload.animationState,
+        animationPoseId: savedJob.payload.animationPoseId,
+        animationPoseLabel: savedJob.payload.animationPoseLabel,
+        animationPoseInstruction: savedJob.payload.animationPoseInstruction,
         status,
         totalSteps: 4,
         payload: { ...savedJob.payload, name },
       };
       if (status === 'running') {
-        const pngPath = resolve(workspaceDirectory, folder.path, `${assetName}.png`);
-        try {
-          await access(pngPath, constants.R_OK);
-          job.status = 'complete';
-          job.stage = 'PNG saved before the local Forge restart.';
-          job.result = { pngPath, model: job.payload.model ?? defaultModel, assetName, style: job.payload.style ?? projectConfig.styles[0].id, folderId: folder.id, animationState: job.payload.animationState, transparencyVersion: PNG_TRANSPARENCY_VERSION };
-          job.finishedAt = new Date().toISOString();
-          await recordArtwork(job.result, name);
-        } catch {
-          job.status = 'queued';
-          job.stage = 'Resuming after a local Forge restart…';
-          job.step = 0;
-          job.phase = 'preparing';
-          delete job.error;
-          delete job.startedAt;
-        }
+        // An overwrite job can have a valid older PNG at its destination.
+        // Treating that file as proof of completion after a restart silently
+        // loses the newly requested generation, so always resume the job.
+        job.status = 'queued';
+        job.stage = 'Resuming after a local Forge restart…';
+        job.step = 0;
+        job.phase = 'preparing';
+        delete job.error;
+        delete job.startedAt;
       }
       jobs.set(job.id, job);
       if (job.status === 'queued') recoveredIds.add(job.id);
@@ -406,6 +623,17 @@ function allPublicJobs() {
   return [...jobs.values()].sort((left, right) => Number(right.id) - Number(left.id)).map(publicJob);
 }
 
+async function clearFinishedJobs() {
+  let removed = 0;
+  for (const [id, job] of jobs) {
+    if (!['complete', 'failed'].includes(job.status)) continue;
+    jobs.delete(id);
+    removed += 1;
+  }
+  await persistJobStore();
+  return removed;
+}
+
 async function loadArtworkHistory() {
   try {
     const history = JSON.parse(await readFile(historyFile, 'utf8'));
@@ -416,22 +644,35 @@ async function loadArtworkHistory() {
   }
 }
 
-async function recordArtwork(result, name) {
+async function recordArtwork(result, name, guidance) {
   const history = await loadArtworkHistory();
-  const record = { name, assetName: result.assetName, folderId: result.folderId, pngPath: result.pngPath, style: result.style, model: result.model, animationState: result.animationState, transparencyVersion: result.transparencyVersion ?? PNG_TRANSPARENCY_VERSION, createdAt: new Date().toISOString() };
-  await writeFile(historyFile, `${JSON.stringify([record, ...history.filter((entry) => entry.pngPath !== record.pngPath)], null, 2)}\n`);
+  // Keep history portable between a host run and the Docker workspace mount.
+  // Older records contain an absolute host path, which cannot exist inside the
+  // container, so folderId + assetName are the canonical identity instead.
+  const record = { name, ...(guidance ? { guidance } : {}), assetName: result.assetName, folderId: result.folderId, pngPath: relative(workspaceDirectory, result.pngPath), style: result.style, model: result.model, animationState: result.animationState, animationPoseId: result.animationPoseId, animationPoseLabel: result.animationPoseLabel, animationPoseInstruction: result.animationPoseInstruction, transparencyMethod: result.transparencyMethod ?? 'white-key', transparencyVersion: result.transparencyVersion ?? PNG_TRANSPARENCY_VERSION, createdAt: new Date().toISOString() };
+  await writeFile(historyFile, `${JSON.stringify([record, ...history.filter((entry) => entry.folderId !== record.folderId || entry.assetName !== record.assetName)], null, 2)}\n`);
 }
 
-function publicArtwork({ folder, assetName, name = assetName, pngPath, style = projectConfig.styles[0].id, animationState, createdAt, origin }) {
+function artworkFilePath(folder, assetName) {
+  return resolve(workspaceDirectory, folder.path, `${assetName}.png`);
+}
+
+function publicArtwork({ folder, assetName, name = assetName, guidance, pngPath, style = projectConfig.styles[0].id, model = defaultModel, animationState, animationPoseId, animationPoseLabel, animationPoseInstruction, createdAt, origin }) {
   return {
     id: `${folder.id}:${assetName}`,
     name,
+    guidance,
     assetName,
     pngPath,
     folderId: folder.id,
+    assetType: folder.label,
     outputDirectory: folder.path,
     style,
+    model,
     animationState,
+    animationPoseId,
+    animationPoseLabel,
+    animationPoseInstruction,
     createdAt,
     origin,
     previewUrl: `/api/artwork/${encodeURIComponent(folder.id)}/${encodeURIComponent(assetName)}/preview.png`,
@@ -444,9 +685,27 @@ async function generatedArtwork() {
     const folder = projectConfig.outputFolders.find((candidate) => candidate.id === entry.folderId);
     if (!folder || !assetNamePattern.test(entry.assetName ?? '') || !projectConfig.styles.some((style) => style.id === (entry.style ?? projectConfig.styles[0].id))) continue;
     try {
-      await access(entry.pngPath, constants.R_OK);
-      items.set(`${folder.id}:${entry.assetName}`, publicArtwork({ ...entry, folder, origin: 'recorded' }));
+      const pngPath = artworkFilePath(folder, entry.assetName);
+      await access(pngPath, constants.R_OK);
+      items.set(`${folder.id}:${entry.assetName}`, publicArtwork({ ...entry, folder, pngPath, origin: 'recorded' }));
     } catch { /* Omit moved or removed assets. */ }
+  }
+  // History is supplemental metadata, not the catalogue of record. This also
+  // recovers artwork after a project clone, a cleared history file, or a move
+  // between a host process and a Docker volume.
+  for (const folder of projectConfig.outputFolders) {
+    try {
+      const entries = await readdir(resolve(workspaceDirectory, folder.path), { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.png')) continue;
+        const assetName = entry.name.slice(0, -4);
+        const id = `${folder.id}:${assetName}`;
+        if (!assetNamePattern.test(assetName) || items.has(id)) continue;
+        const pngPath = artworkFilePath(folder, assetName);
+        const details = await stat(pngPath);
+        items.set(id, publicArtwork({ folder, assetName, pngPath, createdAt: details.mtime.toISOString(), origin: 'discovered' }));
+      }
+    } catch { /* Missing configured folders do not prevent other art loading. */ }
   }
   return [...items.values()].sort((left, right) => String(right.createdAt).localeCompare(String(left.createdAt)));
 }
@@ -458,8 +717,7 @@ async function deleteRecordedArtwork(folderId, assetName) {
   const record = history.find((entry) => entry.folderId === folderId && entry.assetName === assetName);
   if (!record) throw new Error('Only artwork recorded by Forge can be deleted here.');
 
-  const pngPath = resolve(workspaceDirectory, folder.path, `${assetName}.png`);
-  if (record.pngPath !== pngPath) throw new Error('The recorded artwork path is not valid for this project.');
+  const pngPath = artworkFilePath(folder, assetName);
   await access(resolve(workspaceDirectory, folder.path), constants.W_OK);
   await access(pngPath, constants.F_OK);
   await unlink(pngPath);
@@ -477,42 +735,88 @@ const server = createServer(async (request, response) => {
       json(response, 200, { jobs: allPublicJobs() });
       return;
     }
+    const rerunJobMatch = request.method === 'POST' && request.url?.match(/^\/api\/jobs\/([0-9]+)\/rerun$/);
+    if (rerunJobMatch) {
+      const job = jobs.get(rerunJobMatch[1]);
+      if (!job || job.kind !== 'forge' || job.status !== 'failed' || !job.payload) throw new Error('Only a failed artwork job can be rerun.');
+      const folder = selectedOutputFolder(job.payload.outputDirectory);
+      artworkStyle(job.payload.style ?? projectConfig.styles[0].id);
+      assetFileName(job.payload.name);
+      const [rerun] = await queueJobs('forge', [{ ...job.payload, outputDirectory: folder.path }]);
+      json(response, 202, { job: rerun });
+      return;
+    }
+    if (request.method === 'DELETE' && request.url === '/api/jobs/completed') {
+      json(response, 200, { removed: await clearFinishedJobs() });
+      return;
+    }
     if (request.method === 'GET' && request.url === '/api/config') {
-      json(response, 200, projectConfig);
+      json(response, 200, { ...projectConfig, models: fluxModels, summonAnimationStates });
       return;
     }
     if (request.method === 'GET' && request.url === '/api/artwork') {
       json(response, 200, { artwork: await generatedArtwork() });
       return;
     }
+    const summonPoseRegenerateMatch = request.method === 'POST' && request.url?.match(/^\/api\/summons\/([a-z0-9-]+)\/([a-z0-9-]+)\/animation-poses\/([a-z0-9-]+)\/regenerate$/);
+    if (summonPoseRegenerateMatch) {
+      const [, folderId, assetName, stateId] = summonPoseRegenerateMatch;
+      const requestPayload = await requestBody(request);
+      const folder = projectConfig.outputFolders.find((candidate) => candidate.id === folderId);
+      if (!folder || folder.id !== 'summons') throw new Error('Animation poses can only be regenerated for recorded summon artwork.');
+      const record = (await loadArtworkHistory()).find((entry) => entry.folderId === folderId && entry.assetName === assetName && !entry.animationState);
+      if (!record) throw new Error('The original recorded summon artwork was not found.');
+      const selectedPose = summonAnimationPose(stateId, requestPayload.pose?.presetId, requestPayload.pose?.instruction);
+      const style = record.style ?? projectConfig.styles[0].id;
+      artworkStyle(style);
+      const [job] = await queueJobs('forge', [{
+        name: `${record.name} ${selectedPose.state.label}`,
+        subjectName: record.guidance ? `${record.name} (${record.guidance})` : record.name,
+        ...(record.guidance ? { guidance: record.guidance } : {}),
+        outputDirectory: folder.path,
+        style,
+        model: qwenImageEditModel,
+        animationState: selectedPose.state.id,
+        animationPoseId: selectedPose.pose.id,
+        animationPoseLabel: selectedPose.pose.label,
+        animationPoseInstruction: selectedPose.instruction,
+        referenceImagePath: artworkFilePath(folder, assetName),
+        overwrite: true,
+      }]);
+      json(response, 202, { job, engine: 'qwen' });
+      return;
+    }
     const summonAnimationMatch = request.method === 'POST' && request.url?.match(/^\/api\/summons\/([a-z0-9-]+)\/([a-z0-9-]+)\/animation-poses$/);
     if (summonAnimationMatch) {
       const [folderId, assetName] = summonAnimationMatch.slice(1);
+      const requestPayload = await requestBody(request);
+      if (!requestPayload.poses || typeof requestPayload.poses !== 'object' || Array.isArray(requestPayload.poses)) throw new Error('Choose a pose instruction for charge, attack, and exit.');
       const folder = projectConfig.outputFolders.find((candidate) => candidate.id === folderId);
       if (!folder || folder.id !== 'summons') throw new Error('Animation poses can only be created for recorded summon artwork.');
       const record = (await loadArtworkHistory()).find((entry) => entry.folderId === folderId && entry.assetName === assetName && !entry.animationState);
       if (!record) throw new Error('The original recorded summon artwork was not found.');
       const style = record.style ?? projectConfig.styles[0].id;
       artworkStyle(style);
-      const payloads = summonAnimationStates.map((state) => ({
-        name: `${record.name} ${state.label}`,
-        subjectName: record.name,
-        outputDirectory: folder.path,
-        style,
-        model: defaultModel,
-        animationState: state.id,
-      }));
-      for (const payload of payloads) {
-        const pngPath = resolve(workspaceDirectory, folder.path, `${assetFileName(payload.name)}.png`);
-        try {
-          await access(pngPath, constants.F_OK);
-          throw new Error(`${pngPath} already exists. Regenerate that pose from its gallery card instead.`);
-        } catch (error) {
-          if (error.code !== 'ENOENT') throw error;
-        }
-      }
+      const payloads = summonAnimationStates.map((state) => {
+        const selection = requestPayload.poses[state.id];
+        const selectedPose = summonAnimationPose(state.id, selection?.presetId, selection?.instruction);
+        return {
+          name: `${record.name} ${state.label}`,
+          subjectName: record.guidance ? `${record.name} (${record.guidance})` : record.name,
+          ...(record.guidance ? { guidance: record.guidance } : {}),
+          outputDirectory: folder.path,
+          style,
+          model: qwenImageEditModel,
+          animationState: state.id,
+          animationPoseId: selectedPose.pose.id,
+          animationPoseLabel: selectedPose.pose.label,
+          animationPoseInstruction: selectedPose.instruction,
+          referenceImagePath: artworkFilePath(folder, assetName),
+          overwrite: true,
+        };
+      });
       const queuedJobs = await queueJobs('forge', payloads);
-      json(response, 202, { jobs: queuedJobs, states: summonAnimationStates.map((state) => state.id) });
+      json(response, 202, { jobs: queuedJobs, states: summonAnimationStates.map((state) => state.id), engine: 'qwen' });
       return;
     }
     const deleteArtworkMatch = request.method === 'DELETE' && request.url?.match(/^\/api\/artwork\/([a-z0-9-]+)\/([a-z0-9-]+)$/);
@@ -525,11 +829,12 @@ const server = createServer(async (request, response) => {
     }
     if (request.method === 'POST' && request.url === '/api/forge') {
       const payload = await requestBody(request);
-      const names = artworkNames(payload.name);
+      const entries = artworkEntries(payload.name);
       selectedOutputFolder(payload.outputDirectory);
       artworkStyle(payload.style ?? projectConfig.styles[0].id);
+      if (payload.model !== undefined && !isSupportedModel(payload.model)) throw new Error('Choose a supported image model.');
       if (payload.animationState) summonAnimationState(payload.animationState);
-      const queuedJobs = await queueJobs('forge', names.map((name) => ({ ...payload, name })));
+      const queuedJobs = await queueJobs('forge', entries.map(({ name, guidance, subjectName }) => ({ ...payload, name, ...(guidance ? { guidance } : {}), ...(subjectName ? { subjectName } : {}) })));
       json(response, 202, { jobs: queuedJobs });
       return;
     }
@@ -541,8 +846,9 @@ const server = createServer(async (request, response) => {
         json(response, 404, { error: 'PNG preview is not available yet.' });
         return;
       }
+      const png = await readFile(pngPath);
       response.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
-      response.end(await readFile(pngPath));
+      response.end(png);
       return;
     }
     const artworkPreviewMatch = request.method === 'GET' && request.url?.match(/^\/api\/artwork\/([a-z0-9-]+)\/([a-z0-9-]+)\/preview\.png$/);
@@ -552,13 +858,18 @@ const server = createServer(async (request, response) => {
         json(response, 404, { error: 'Artwork folder was not found.' });
         return;
       }
-      const pngPath = resolve(workspaceDirectory, folder.path, `${artworkPreviewMatch[2]}.png`);
+      const pngPath = artworkFilePath(folder, artworkPreviewMatch[2]);
+      const png = await readFile(pngPath);
       response.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
-      response.end(await readFile(pngPath));
+      response.end(png);
       return;
     }
     json(response, 404, { error: 'Not found.' });
   } catch (error) {
+    if (response.headersSent || response.writableEnded) {
+      response.destroy();
+      return;
+    }
     json(response, 400, { error: error instanceof Error ? error.message : 'Asset generation failed.' });
   }
 });
@@ -568,5 +879,49 @@ void processQueue();
 
 server.listen(port, host, () => {
   console.log(`Asset Forge is ready at http://${host}:${port}`);
-  console.log('This server is local-only. Press Ctrl+C to stop it.');
+  console.log('Press Ctrl+C to stop it.');
 });
+
+if (host === '127.0.0.1' && !qwenHostApi) {
+  const bridgeConfig = await readFile(qwenBridgeKeyFile, 'utf8').then(text => text.trim()).catch(error => {
+    if (error.code !== 'ENOENT') console.error('Qwen bridge key unavailable:', error.message);
+    return '';
+  });
+  if (/^[a-f0-9]{64}$/.test(bridgeConfig)) {
+    const qwenBridge = createServer(async (request, response) => {
+      const key = Buffer.from(String(request.headers['x-asset-forge-qwen'] ?? ''));
+      if (request.method !== 'POST' || request.url !== qwenBridgePath || request.headers.origin ||
+          key.length !== 64 || !timingSafeEqual(key, Buffer.from(bridgeConfig))) {
+        json(response, 404, { error: 'Not found.' });
+        return;
+      }
+      try {
+        const payload = await requestBody(request, qwenBridgeBodyLimit);
+        if (typeof payload?.prompt !== 'string' || !payload.prompt.trim() || payload.prompt.length > 32_000 ||
+            typeof payload.image !== 'string') throw new Error('Qwen requires a prompt and reference PNG.');
+        const reference = Buffer.from(payload.image, 'base64');
+        if (!reference.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+          throw new Error('Qwen reference must be a PNG.');
+        }
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        // JSON allows leading whitespace, so keep the connection active while Metal runs.
+        response.write('\n');
+        const heartbeat = setInterval(() => response.write('\n'), 15000);
+        const clearHeartbeat = () => clearInterval(heartbeat);
+        response.once('close', clearHeartbeat);
+        try {
+          const png = await runNativeQwen(payload.prompt, reference);
+          if (!response.destroyed) response.end(JSON.stringify({ image: png.toString('base64') }));
+        } catch (error) {
+          if (!response.destroyed) response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'Qwen generation failed.' }));
+        } finally {
+          clearHeartbeat();
+        }
+      } catch (error) {
+        json(response, 400, { error: error instanceof Error ? error.message : 'Qwen generation failed.' });
+      }
+    });
+    qwenBridge.on('error', error => console.error('Qwen bridge could not start:', error.message));
+    qwenBridge.listen(4178, '192.168.1.89');
+  }
+}

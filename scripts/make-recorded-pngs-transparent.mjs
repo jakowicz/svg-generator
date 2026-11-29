@@ -16,7 +16,10 @@ try {
 if (!Array.isArray(history)) throw new Error('Asset Forge history must contain an array.');
 
 const markCurrent = process.argv.includes('--mark-current');
-const paths = [...new Set(history.filter((entry) => entry?.transparencyVersion !== PNG_TRANSPARENCY_VERSION).map((entry) => entry?.pngPath).filter((pngPath) => typeof pngPath === 'string'))];
+const paths = [...new Set(history
+  .filter((entry) => entry?.transparencyMethod !== 'magenta-key' && entry?.transparencyVersion !== PNG_TRANSPARENCY_VERSION)
+  .map((entry) => entry?.pngPath)
+  .filter((pngPath) => typeof pngPath === 'string'))];
 let changed = 0;
 let skipped = 0;
 const processedPaths = new Set();

@@ -1,6 +1,9 @@
 import { PNG } from 'pngjs';
 
 export const PNG_TRANSPARENCY_VERSION = 6;
+export const PNG_CHROMA_KEY_VERSION = 1;
+
+const MAGENTA_KEY = Object.freeze({ red: 255, green: 0, blue: 255 });
 
 function isEdgeMattePixel({ data }, pixel) {
   const offset = pixel * 4;
@@ -111,3 +114,73 @@ export function makeWhiteBackgroundTransparent(pngData) {
   }
   return { pngData: PNG.sync.write(image), removedPixels };
 }
+
+/**
+ * Removes the deliberately reserved magenta canvas used by new Forge artwork.
+ * The prompt prohibits pink/magenta in the subject, so keying every matching
+ * pixel also clears canvas islands inside open silhouettes such as wings.
+ */
+export function makeMagentaBackgroundTransparent(pngData) {
+  let image;
+  try {
+    image = PNG.sync.read(pngData);
+  } catch (error) {
+    throw new Error(`Flux returned an unreadable PNG: ${error.message}`);
+  }
+
+  let removedPixels = 0;
+  const { data } = image;
+  for (let offset = 0; offset < data.length; offset += 4) {
+    const red = data[offset];
+    const green = data[offset + 1];
+    const blue = data[offset + 2];
+    const magentaStrength = (red + blue) / 2 - green;
+    const magentaBalance = Math.abs(red - blue);
+    // This covers the exact #FF00FF canvas plus Flux's anti-aliased pink
+    // pixels. It deliberately does not target whites, greys, or yellows.
+    const isReservedCanvas = red >= 80
+      && blue >= 80
+      && green <= 180
+      && magentaStrength >= 65
+      && magentaBalance <= 110;
+    if (isReservedCanvas && data[offset + 3] !== 0) {
+      data[offset + 3] = 0;
+      removedPixels += 1;
+    }
+  }
+
+  // Flux sometimes paints a dark-purple anti-aliasing stroke immediately
+  // inside the key canvas. It is not close enough to #FF00FF to key away, but
+  // leaving it produces a visible pink rim on dark game backgrounds. Recolour
+  // only pixels touching transparency, preserving red/orange artwork and all
+  // interior details while keeping the silhouette smooth.
+  const { width, height } = image;
+  for (let y = 1; y < height - 1; y += 1) {
+    for (let x = 1; x < width - 1; x += 1) {
+      const offset = (y * width + x) * 4;
+      if (data[offset + 3] === 0) continue;
+      let touchesCanvas = false;
+      for (let yOffset = -1; yOffset <= 1; yOffset += 1) {
+        for (let xOffset = -1; xOffset <= 1; xOffset += 1) {
+          if (data[((y + yOffset) * width + x + xOffset) * 4 + 3] === 0) touchesCanvas = true;
+        }
+      }
+      if (!touchesCanvas) continue;
+      const red = data[offset];
+      const green = data[offset + 1];
+      const blue = data[offset + 2];
+      const isPurpleFringe = red >= 40
+        && red - green >= 25
+        && blue - green >= 4
+        && blue / red >= 0.12;
+      if (!isPurpleFringe) continue;
+      const brightness = (red + green + blue) / 3;
+      data[offset] = Math.min(22, Math.round(brightness * 0.18));
+      data[offset + 1] = Math.min(18, Math.round(brightness * 0.12));
+      data[offset + 2] = Math.min(26, Math.round(brightness * 0.22));
+    }
+  }
+  return { pngData: PNG.sync.write(image), removedPixels };
+}
+
+export const MAGENTA_KEY_BACKGROUND_DESCRIPTION = `plain, solid, opaque hot magenta (${MAGENTA_KEY.red}, ${MAGENTA_KEY.green}, ${MAGENTA_KEY.blue}; #FF00FF)`;

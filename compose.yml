@@ -1,0 +1,32 @@
+name: emberhold
+
+services:
+  asset-forge:
+    build: .
+    restart: unless-stopped
+    ports:
+      # Localhost port 4177 is served by the existing native Asset Forge service.
+      # Publish Docker on the LAN address without colliding with that listener.
+      - "192.168.1.89:${ASSET_FORGE_PORT:-4177}:4177"
+    environment:
+      ASSET_FORGE_HOST: 0.0.0.0
+      ASSET_FORGE_PORT: 4177
+      # Docker Desktop's hostname for a service running directly on your Mac.
+      OLLAMA_API_URL: "${OLLAMA_API_URL:-http://host.docker.internal:11434}"
+      COMFYUI_API_URL: "${COMFYUI_API_URL:-http://host.docker.internal:8188}"
+      QWEN_HOST_API_URL: "${QWEN_HOST_API_URL:-http://192.168.1.89:4178}"
+      QWEN_BRIDGE_KEY_FILE: /run/secrets/qwen-bridge-key
+    volumes:
+      - ${HOME}/.config/asset-forge/qwen-bridge-key:/run/secrets/qwen-bridge-key:ro
+      # Asset Forge runs against the consuming game's project root.
+      - ../..:/workspace
+      # Set ASSET_FORGE_ARTWORK_DIR to an absolute host path when artwork lives
+      # outside the project. Forge can then read existing files and write new
+      # PNGs using its normal asset-forge.config.json paths.
+      - "${ASSET_FORGE_ARTWORK_DIR:-../../public/assets/svg}:/workspace/public/assets/svg"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4177/api/config').then(response => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
